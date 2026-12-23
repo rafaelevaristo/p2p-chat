@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P2P Chat</title>
+<style>
+  :root { color-scheme: light dark; --accent: #2563eb; --line: #8885; }
+  * { box-sizing: border-box; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 640px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  [hidden] { display: none !important; }
+  textarea, input { width: 100%; font: inherit; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+  textarea { height: 96px; font: 12px/1.4 monospace; resize: vertical; }
+  button { font: inherit; padding: 10px 16px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  label { display: block; margin: 20px 0 6px; font-weight: 600; }
+  .row { display: flex; gap: 8px; margin-top: 8px; }
+  #status { margin: 4px 0 20px; opacity: .8; }
+  #log { height: 50vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { max-width: 80%; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .me { align-self: flex-end; background: var(--accent); color: #fff; }
+  .peer { align-self: flex-start; background: #8883; }
+</style>
+</head>
+<body>
+<h1>P2P Chat</h1>
+<p id="status" role="status">Not connected</p>
+
+<section id="start">
+  <button id="create">Create invite</button>
+  <label for="inviteIn">Or paste an invite you received</label>
+  <textarea id="inviteIn" spellcheck="false"></textarea>
+  <div class="row"><button id="join">Join</button></div>
+</section>
+
+<section id="share" hidden>
+  <label for="codeOut" id="codeLabel"></label>
+  <textarea id="codeOut" readonly></textarea>
+  <div class="row"><button id="copy">Copy code</button></div>
+  <div id="replyBox">
+    <label for="replyIn">2. Paste the reply code here</label>
+    <textarea id="replyIn" spellcheck="false"></textarea>
+    <div class="row"><button id="connect">Connect</button></div>
+  </div>
+</section>
+
+<section id="chat" hidden>
+  <div id="log" aria-live="polite"></div>
+  <form id="form" class="row">
+    <input id="text" placeholder="Type a message" aria-label="Message" autocomplete="off">
+    <button id="send">Send</button>
+  </form>
+</section>
+
+<div class="row"><button id="reset" hidden>Start over</button></div>
+
+<script>
+const $ = id => document.getElementById(id);
+// STUN only tells each peer its public address; messages never go through it.
+// Use [] here for a LAN-only chat that contacts no outside server.
+const ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+
+let pc, channel;
+const status = text => { $('status').textContent = text; };
+
+// A code is a base64-encoded WebRTC session description.
+const encode = desc => btoa(JSON.stringify({ type: desc.type, sdp: desc.sdp }));
+function decode(code, type) {
+  let desc;
+  try { desc = JSON.parse(atob(code.replace(/\s/g, ''))); } catch { /* reported below */ }
+  if (!desc?.sdp) throw new Error('That code is not valid. Check that you copied all of it.');
+  if (desc.type !== type) {
+    throw new Error(type === 'offer' ? 'That is a reply code, not an invite.' : 'That is an invite, not a reply code.');
+  }
+  return desc;
+}
+
+function newPeer() {
+  pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connecting') status('Connecting…');
+    if (pc.connectionState === 'disconnected') status('Connection interrupted, trying to recover…');
+    if (pc.connectionState === 'connected' && channel?.readyState === 'open') status('Connected');
+    if (pc.connectionState === 'failed') ended('Connection failed. The networks may block direct connections.');
+  };
+}
+
+function useChannel(ch) {
+  channel = ch;
+  ch.onopen = () => {
+    status('Connected');
+    $('share').hidden = true;
+    $('chat').hidden = false;
+    $('text').focus();
+  };
+  ch.onmessage = e => addMessage(e.data, 'peer');
+  ch.onclose = () => ended('The other person disconnected');
+}
+
+function ended(text) {
+  status(text);
+  $('text').disabled = $('send').disabled = true;
+}
+
+// All network addresses must be in the code, since it is only sent once.
+function gatherIce() {
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, 5000);
+    const check = () => {
+      if (pc.iceGatheringState === 'complete') { clearTimeout(timer); resolve(); }
+    };
+    pc.addEventListener('icegatheringstatechange', check);
+    check();
+  });
+}
+
+async function showCode(label) {
+  $('start').hidden = true;
+  $('reset').hidden = false;
+  status('Preparing code…');
+  await gatherIce();
+  $('codeLabel').textContent = label;
+  $('codeOut').value = encode(pc.localDescription);
+  $('share').hidden = false;
+}
+
+function addMessage(text, who) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + who;
+  el.textContent = text;
+  $('log').append(el);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+// Runs a click action with its button disabled, and shows any error.
+const onClick = (id, action) => $(id).addEventListener('click', async () => {
+  $(id).disabled = true;
+  try { await action(); } catch (e) { status(e.message); }
+  $(id).disabled = false;
+});
+
+onClick('create', async () => {
+  newPeer();
+  useChannel(pc.createDataChannel('chat'));
+  await pc.setLocalDescription(await pc.createOffer());
+  await showCode('1. Send this invite to the other person');
+  status('Waiting for the reply code');
+});
+
+onClick('join', async () => {
+  const offer = decode($('inviteIn').value, 'offer');
+  newPeer();
+  pc.ondatachannel = e => useChannel(e.channel);
+  await pc.setRemoteDescription(offer);
+  await pc.setLocalDescription(await pc.createAnswer());
+  $('replyBox').hidden = true;
+  await showCode('Send this reply code back');
+  status('Waiting for the other person to connect. Keep this page open.');
+});
+
+onClick('connect', async () => {
+  await pc.setRemoteDescription(decode($('replyIn').value, 'answer'));
+});
+
+onClick('copy', async () => {
+  $('codeOut').select();
+  try { await navigator.clipboard.writeText($('codeOut').value); }
+  catch { if (!document.execCommand('copy')) throw new Error('Copy failed. Press Ctrl+C to copy the selected code.'); }
+  $('copy').textContent = 'Copied';
+  setTimeout(() => { $('copy').textContent = 'Copy code'; }, 1500);
+});
+
+$('reset').addEventListener('click', () => location.reload());
+
+$('form').addEventListener('submit', e => {
+  e.preventDefault();
+  const text = $('text').value.trim();
+  if (!text || channel?.readyState !== 'open') return;
+  try { channel.send(text); } catch (err) { status('Not sent: ' + err.message); return; }
+  addMessage(text, 'me');
+  $('text').value = '';
+});
+
+window.addEventListener('pagehide', () => pc?.close());
+</script>
+</body>
+</html>
